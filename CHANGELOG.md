@@ -1,3 +1,13 @@
+## Unreleased
+
+## Features
+
+* pgxpool: add `MaxConnCreateConcurrency` (`pool_max_conn_create_concurrency`) to limit how many connections the pool
+  establishes at once while filling up to `MinConns` or `MinIdleConns`. It is clamped to at most `MaxConns-1` so
+  `Acquire` always has room to create a connection, defaulting to 10. Failed background connects now retry with
+  exponential backoff and equal jitter instead of waiting for the next health check, and `Stat` exposes
+  `BackgroundConnectFailures`, `MinConns`, and `MinIdleConns` so a pool stuck below its minimum is observable.
+
 # 5.13.0 (November 11, 2026)
 
 This release adds automatic client certificate reloading and temporal precision metadata for `database/sql`.

@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/internal/pgmock"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/pgxtest"
@@ -161,28 +163,34 @@ func TestPoolInitialConnectionError(t *testing.T) {
 func TestParseConfigExtractsPoolArguments(t *testing.T) {
 	t.Parallel()
 
-	config, err := pgxpool.ParseConfig("pool_max_conns=42 pool_min_conns=1 pool_min_idle_conns=2 pool_ping_timeout=250ms")
+	config, err := pgxpool.ParseConfig("pool_max_conns=42 pool_min_conns=1 pool_min_idle_conns=2 pool_ping_timeout=250ms pool_max_conn_create_concurrency=7")
 	assert.NoError(t, err)
 	assert.EqualValues(t, 42, config.MaxConns)
 	assert.EqualValues(t, 1, config.MinConns)
 	assert.EqualValues(t, 2, config.MinIdleConns)
 	assert.Equal(t, 250*time.Millisecond, config.PingTimeout)
+	assert.EqualValues(t, 7, config.MaxConnCreateConcurrency)
 
 	// Anything left in RuntimeParams is sent to the server as a startup parameter, which makes every connection fail
 	// with "unrecognized configuration parameter".
 	assert.NotContains(t, config.ConnConfig.Config.RuntimeParams, "pool_max_conns")
 	assert.NotContains(t, config.ConnConfig.Config.RuntimeParams, "pool_min_conns")
 	assert.NotContains(t, config.ConnConfig.Config.RuntimeParams, "pool_min_idle_conns")
+	assert.NotContains(t, config.ConnConfig.Config.RuntimeParams, "pool_max_conn_create_concurrency")
 	assert.NotContains(t, config.ConnConfig.Config.RuntimeParams, "pool_ping_timeout")
 
 	config, err = pgxpool.ParseConfig("")
 	assert.NoError(t, err)
 	assert.Zero(t, config.PingTimeout)
+	assert.Zero(t, config.MaxConnCreateConcurrency)
 
 	for _, v := range []string{"abc", "250"} {
 		_, err := pgxpool.ParseConfig("pool_ping_timeout=" + v)
 		assert.Errorf(t, err, "pool_ping_timeout=%s should be rejected", v)
 	}
+
+	_, err = pgxpool.ParseConfig("pool_max_conn_create_concurrency=0")
+	assert.Error(t, err)
 }
 
 func TestConstructorIgnoresContext(t *testing.T) {
@@ -1759,4 +1767,247 @@ func TestPoolCollectRowsStructAndRowPlan(t *testing.T) {
 	require.Len(t, items2, 50)
 	require.Equal(t, 1, initCalls)
 	require.Equal(t, Item{ID: 50, Name: "name_50"}, items2[49])
+}
+
+// peakTrackingDialer returns a DialFunc that completes a mocked PostgreSQL
+// handshake for every call. It records the number of dials in flight at once
+// (the concurrency peak) and blocks each dial until the returned release
+// function is called, which makes the ordering of concurrent dials
+// deterministic.
+func peakTrackingDialer(t *testing.T) (dial pgconn.DialFunc, release func(), peak *atomic.Int32, attempts *atomic.Int64) {
+	t.Helper()
+
+	var inFlight atomic.Int32
+	peak = new(atomic.Int32)
+	attempts = new(atomic.Int64)
+	gate := make(chan struct{})
+
+	dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		current := inFlight.Add(1)
+		for {
+			recorded := peak.Load()
+			if current <= recorded || peak.CompareAndSwap(recorded, current) {
+				break
+			}
+		}
+		attempts.Add(1)
+
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			backend := pgproto3.NewBackend(server, server)
+			script := pgmock.Script{Steps: pgmock.AcceptUnauthenticatedConnRequestSteps()}
+			_ = script.Run(backend)
+		}()
+
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			client.Close()
+			inFlight.Add(-1)
+			return nil, ctx.Err()
+		}
+		inFlight.Add(-1)
+		return client, nil
+	}
+
+	release = func() { close(gate) }
+	return dial, release, peak, attempts
+}
+
+// TestPoolBackgroundFillLimitsDialConcurrency verifies that filling MinConns
+// after a restart dials through a bounded number of connections at once rather
+// than releasing the whole gap as simultaneous goroutines.
+func TestPoolBackgroundFillLimitsDialConcurrency(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.MaxConns = 30
+		config.MinConns = 20
+		config.MaxConnCreateConcurrency = 4
+		config.HealthCheckPeriod = time.Hour
+
+		dial, release, peak, attempts := peakTrackingDialer(t)
+		config.ConnConfig.DialFunc = dial
+
+		pool, err := pgxpool.NewWithConfig(context.Background(), config)
+		require.NoError(t, err)
+		defer pool.Close()
+
+		synctest.Wait()
+		require.EqualValues(t, 4, peak.Load())
+		require.EqualValues(t, 4, attempts.Load())
+
+		release()
+
+		for range 500 {
+			time.Sleep(10 * time.Millisecond)
+			if pool.Stat().IdleConns() == 20 {
+				break
+			}
+		}
+
+		stat := pool.Stat()
+		require.EqualValues(t, 20, stat.IdleConns())
+		require.EqualValues(t, 20, stat.TotalConns())
+		require.EqualValues(t, 20, attempts.Load())
+		require.LessOrEqual(t, peak.Load(), int32(4))
+		require.Zero(t, stat.BackgroundConnectFailures())
+		require.EqualValues(t, 20, stat.MinConns())
+	})
+}
+
+// TestPoolBackgroundFillKeepsHeadroomForAcquire verifies that Acquire can
+// create its own connection while the throttled background fill is still in
+// progress instead of queueing behind it.
+func TestPoolBackgroundFillKeepsHeadroomForAcquire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.MaxConns = 6
+		config.MinConns = 4
+		config.MaxConnCreateConcurrency = 4
+		config.HealthCheckPeriod = time.Hour
+
+		dial, release, peak, _ := peakTrackingDialer(t)
+		config.ConnConfig.DialFunc = dial
+
+		pool, err := pgxpool.NewWithConfig(context.Background(), config)
+		require.NoError(t, err)
+		defer pool.Close()
+
+		synctest.Wait()
+		require.EqualValues(t, 4, pool.Stat().ConstructingConns())
+
+		acquired := make(chan *pgxpool.Conn, 1)
+		go func() {
+			c, err := pool.Acquire(context.Background())
+			require.NoError(t, err)
+			acquired <- c
+		}()
+
+		// The Acquire dial starts immediately even though the background fill is
+		// already using every background slot, pushing the observed peak past it.
+		for range 500 {
+			time.Sleep(time.Millisecond)
+			if peak.Load() >= 5 {
+				break
+			}
+		}
+		require.GreaterOrEqual(t, peak.Load(), int32(5))
+		require.LessOrEqual(t, peak.Load(), int32(6))
+
+		release()
+		select {
+		case c := <-acquired:
+			c.Release()
+		case <-time.After(5 * time.Second):
+			t.Fatal("Acquire did not complete after background dials were released")
+		}
+
+		stat := pool.Stat()
+		require.EqualValues(t, 5, stat.TotalConns())
+		require.Zero(t, stat.BackgroundConnectFailures())
+	})
+}
+
+// TestPoolBackgroundFillRetriesWithBackoff verifies that a failed background
+// dial is retried with exponentially growing, jittered delays instead of being
+// abandoned until the next health check, and that the failures are observable.
+func TestPoolBackgroundFillRetriesWithBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.MaxConns = 4
+		config.MinConns = 1
+		config.HealthCheckPeriod = time.Hour
+
+		var attempts atomic.Int64
+		var failureTimes []time.Time
+		var failureMu sync.Mutex
+		config.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+			n := attempts.Add(1)
+			if n <= 3 {
+				failureMu.Lock()
+				failureTimes = append(failureTimes, time.Now())
+				failureMu.Unlock()
+				return nil, errors.New("server is restarting")
+			}
+
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				backend := pgproto3.NewBackend(server, server)
+				script := pgmock.Script{Steps: pgmock.AcceptUnauthenticatedConnRequestSteps()}
+				_ = script.Run(backend)
+			}()
+			return client, nil
+		}
+
+		pool, err := pgxpool.NewWithConfig(context.Background(), config)
+		require.NoError(t, err)
+		defer pool.Close()
+
+		for range 500 {
+			time.Sleep(10 * time.Millisecond)
+			if pool.Stat().IdleConns() == 1 {
+				break
+			}
+		}
+
+		stat := pool.Stat()
+		require.EqualValues(t, 1, stat.IdleConns())
+		require.EqualValues(t, 4, attempts.Load())
+		require.EqualValues(t, 3, stat.BackgroundConnectFailures())
+
+		failureMu.Lock()
+		require.Len(t, failureTimes, 3)
+		// Equal jitter: first gap is in [5ms, 10ms], second in [10ms, 20ms].
+		firstGap := failureTimes[1].Sub(failureTimes[0])
+		secondGap := failureTimes[2].Sub(failureTimes[1])
+		failureMu.Unlock()
+		require.GreaterOrEqual(t, firstGap, 5*time.Millisecond)
+		require.LessOrEqual(t, firstGap, 10*time.Millisecond)
+		require.GreaterOrEqual(t, secondGap, 10*time.Millisecond)
+		require.LessOrEqual(t, secondGap, 20*time.Millisecond)
+	})
+}
+
+// TestPoolBackgroundFillCloseDuringBackoff verifies that closing the pool
+// interrupts workers sleeping between retries instead of blocking on the
+// backoff timer.
+func TestPoolBackgroundFillCloseDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.MaxConns = 2
+		config.MinConns = 1
+		config.HealthCheckPeriod = time.Hour
+
+		config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("server is restarting")
+		}
+
+		pool, err := pgxpool.NewWithConfig(context.Background(), config)
+		require.NoError(t, err)
+
+		for range 500 {
+			time.Sleep(time.Millisecond)
+			if pool.Stat().BackgroundConnectFailures() >= 1 {
+				break
+			}
+		}
+		require.GreaterOrEqual(t, pool.Stat().BackgroundConnectFailures(), int64(1))
+
+		done := make(chan struct{})
+		go func() {
+			pool.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close blocked while a background worker was in backoff")
+		}
+	})
 }

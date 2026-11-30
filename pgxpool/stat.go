@@ -8,10 +8,13 @@ import (
 
 // Stat is a snapshot of Pool statistics.
 type Stat struct {
-	s                    *puddle.Stat
-	newConnsCount        int64
-	lifetimeDestroyCount int64
-	idleDestroyCount     int64
+	s                             *puddle.Stat
+	newConnsCount                 int64
+	lifetimeDestroyCount          int64
+	idleDestroyCount              int64
+	backgroundConnectFailureCount int64
+	minConns                      int32
+	minIdleConns                  int32
 }
 
 // AcquireCount returns the cumulative count of successful acquires from the pool.
@@ -69,6 +72,26 @@ func (s *Stat) TotalConns() int32 {
 // NewConnsCount returns the cumulative count of new connections opened.
 func (s *Stat) NewConnsCount() int64 {
 	return s.newConnsCount
+}
+
+// BackgroundConnectFailures returns the cumulative count of failed background connection attempts made while
+// filling up to MinConns or MinIdleConns. A persistently growing counter together with TotalConns staying below
+// MinConns indicates the pool cannot reach its configured minimum (for example a restarting server rejecting
+// connections). Failures caused by pool Close or the background attempt timeout are not counted.
+func (s *Stat) BackgroundConnectFailures() int64 {
+	return s.backgroundConnectFailureCount
+}
+
+// MinConns returns the configured minimum pool size. Compare with TotalConns to detect a pool that cannot reach
+// its minimum.
+func (s *Stat) MinConns() int32 {
+	return s.minConns
+}
+
+// MinIdleConns returns the configured minimum number of idle connections. Compare with IdleConns to detect a
+// pool that cannot keep that many idle connections.
+func (s *Stat) MinIdleConns() int32 {
+	return s.minIdleConns
 }
 
 // MaxLifetimeDestroyCount returns the cumulative count of connections destroyed

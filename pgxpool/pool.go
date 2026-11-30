@@ -16,13 +16,21 @@ import (
 )
 
 var (
-	defaultMaxConns          = int32(4)
-	defaultMinConns          = int32(0)
-	defaultMinIdleConns      = int32(0)
-	defaultMaxConnLifetime   = time.Hour
-	defaultMaxConnIdleTime   = time.Minute * 30
-	defaultHealthCheckPeriod = time.Minute
-	defaultPingTimeout       = time.Duration(0)
+	defaultMaxConns                 = int32(4)
+	defaultMinConns                 = int32(0)
+	defaultMinIdleConns             = int32(0)
+	defaultMaxConnCreateConcurrency = int32(10)
+	defaultMaxConnLifetime          = time.Hour
+	defaultMaxConnIdleTime          = time.Minute * 30
+	defaultHealthCheckPeriod        = time.Minute
+	defaultPingTimeout              = time.Duration(0)
+
+	// initialBackoff is the first delay before retrying a failed background
+	// connection attempt. The delay doubles on every consecutive failure with
+	// equal jitter applied so that pools restarting against a recovering server
+	// do not hit it in lockstep.
+	initialBackoff = 10 * time.Millisecond
+	maxBackoff     = time.Second
 )
 
 type connResource struct {
@@ -77,26 +85,28 @@ func (cr *connResource) getPoolRows(c *Conn, r pgx.Rows) *poolRows {
 
 // Pool allows for connection reuse.
 type Pool struct {
-	newConnsCount        atomic.Int64
-	lifetimeDestroyCount atomic.Int64
-	idleDestroyCount     atomic.Int64
+	newConnsCount                 atomic.Int64
+	lifetimeDestroyCount          atomic.Int64
+	idleDestroyCount              atomic.Int64
+	backgroundConnectFailureCount atomic.Int64
 
-	p                     *puddle.Pool[*connResource]
-	config                *Config
-	beforeConnect         func(context.Context, *pgx.ConnConfig) error
-	afterConnect          func(context.Context, *pgx.Conn) error
-	prepareConn           func(context.Context, *pgx.Conn) (bool, error)
-	afterRelease          func(*pgx.Conn) bool
-	beforeClose           func(*pgx.Conn)
-	shouldPing            func(context.Context, ShouldPingParams) bool
-	minConns              int32
-	minIdleConns          int32
-	maxConns              int32
-	maxConnLifetime       time.Duration
-	maxConnLifetimeJitter time.Duration
-	maxConnIdleTime       time.Duration
-	healthCheckPeriod     time.Duration
-	pingTimeout           time.Duration
+	p                        *puddle.Pool[*connResource]
+	config                   *Config
+	beforeConnect            func(context.Context, *pgx.ConnConfig) error
+	afterConnect             func(context.Context, *pgx.Conn) error
+	prepareConn              func(context.Context, *pgx.Conn) (bool, error)
+	afterRelease             func(*pgx.Conn) bool
+	beforeClose              func(*pgx.Conn)
+	shouldPing               func(context.Context, ShouldPingParams) bool
+	minConns                 int32
+	minIdleConns             int32
+	maxConns                 int32
+	maxConnCreateConcurrency int32
+	maxConnLifetime          time.Duration
+	maxConnLifetimeJitter    time.Duration
+	maxConnIdleTime          time.Duration
+	healthCheckPeriod        time.Duration
+	pingTimeout              time.Duration
 
 	healthCheckMu    sync.Mutex
 	healthCheckTimer *time.Timer
@@ -182,6 +192,13 @@ type Config struct {
 	// MaxConns is the maximum size of the pool. The default is the greater of 4 or runtime.NumCPU().
 	MaxConns int32
 
+	// MaxConnCreateConcurrency is the maximum number of connections that the pool establishes at the same time while
+	// filling up to MinConns or MinIdleConns in the background. Throttling background connects keeps a restarting
+	// server from being overwhelmed by a burst of simultaneous connection attempts and leaves headroom for Acquire
+	// to create connections without waiting. The default is 10. Values are clamped to at most MaxConns-1 (so Acquire
+	// always has room to grow the pool) and at least 1.
+	MaxConnCreateConcurrency int32
+
 	// MinConns is the minimum size of the pool. After connection closes, the pool might dip below MinConns. A low
 	// number of MinConns might mean the pool is empty after MaxConnLifetime until the health check has a chance
 	// to create new connections.
@@ -246,22 +263,23 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 	}
 
 	p := &Pool{
-		config:                config,
-		beforeConnect:         config.BeforeConnect,
-		afterConnect:          config.AfterConnect,
-		prepareConn:           prepareConn,
-		afterRelease:          config.AfterRelease,
-		beforeClose:           config.BeforeClose,
-		minConns:              config.MinConns,
-		minIdleConns:          config.MinIdleConns,
-		maxConns:              config.MaxConns,
-		maxConnLifetime:       config.MaxConnLifetime,
-		maxConnLifetimeJitter: config.MaxConnLifetimeJitter,
-		maxConnIdleTime:       config.MaxConnIdleTime,
-		pingTimeout:           config.PingTimeout,
-		healthCheckPeriod:     config.HealthCheckPeriod,
-		healthCheckChan:       make(chan struct{}, 1),
-		closeChan:             make(chan struct{}),
+		config:                   config,
+		beforeConnect:            config.BeforeConnect,
+		afterConnect:             config.AfterConnect,
+		prepareConn:              prepareConn,
+		afterRelease:             config.AfterRelease,
+		beforeClose:              config.BeforeClose,
+		minConns:                 config.MinConns,
+		minIdleConns:             config.MinIdleConns,
+		maxConns:                 config.MaxConns,
+		maxConnCreateConcurrency: effectiveMaxConnCreateConcurrency(config),
+		maxConnLifetime:          config.MaxConnLifetime,
+		maxConnLifetimeJitter:    config.MaxConnLifetimeJitter,
+		maxConnIdleTime:          config.MaxConnIdleTime,
+		pingTimeout:              config.PingTimeout,
+		healthCheckPeriod:        config.HealthCheckPeriod,
+		healthCheckChan:          make(chan struct{}, 1),
+		closeChan:                make(chan struct{}),
 	}
 
 	if t, ok := config.ConnConfig.Tracer.(AcquireTracer); ok {
@@ -359,6 +377,7 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 //   - pool_max_conns: integer greater than 0 (default is the greater of 4 or runtime.NumCPU())
 //   - pool_min_conns: integer 0 or greater (default 0)
 //   - pool_min_idle_conns: integer 0 or greater (default 0)
+//   - pool_max_conn_create_concurrency: integer greater than 0 (default 10)
 //   - pool_max_conn_lifetime: duration string (default 1 hour)
 //   - pool_max_conn_idle_time: duration string (default 30 minutes)
 //   - pool_health_check_period: duration string (default 1 minute)
@@ -420,6 +439,18 @@ func ParseConfig(connString string) (*Config, error) {
 		config.MinIdleConns = int32(n)
 	} else {
 		config.MinIdleConns = defaultMinIdleConns
+	}
+
+	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_max_conn_create_concurrency"]; ok {
+		delete(connConfig.Config.RuntimeParams, "pool_max_conn_create_concurrency")
+		n, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_max_conn_create_concurrency", err)
+		}
+		if n < 1 {
+			return nil, pgconn.NewParseConfigError(connString, "pool_max_conn_create_concurrency too small", err)
+		}
+		config.MaxConnCreateConcurrency = int32(n)
 	}
 
 	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_max_conn_lifetime"]; ok {
@@ -595,26 +626,119 @@ func (p *Pool) checkMinConns() error {
 	return nil
 }
 
+// effectiveMaxConnCreateConcurrency limits how many connections the pool dials
+// at once while replenishing idle resources. It always keeps at least one pool
+// slot free so Acquire can create a connection instead of queueing behind the
+// background fill.
+func effectiveMaxConnCreateConcurrency(config *Config) int32 {
+	concurrency := config.MaxConnCreateConcurrency
+	if concurrency <= 0 {
+		concurrency = defaultMaxConnCreateConcurrency
+	}
+	if max := config.MaxConns - 1; max < concurrency {
+		concurrency = max
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	return concurrency
+}
+
+// backoff returns the delay before another background connection attempt after
+// failure number attempt (zero based). It uses equal jitter: a random delay in
+// [half, full] of an exponentially growing window, capped at maxBackoff.
+func backoff(attempt int) time.Duration {
+	window := initialBackoff
+	for range attempt {
+		window *= 2
+		if window >= maxBackoff {
+			window = maxBackoff
+			break
+		}
+	}
+	half := window / 2
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
 func (p *Pool) createIdleResources(parentCtx context.Context, targetResources int) error {
 	ctx, cancel := context.WithTimeout(parentCtx, time.Minute)
 	defer cancel()
 
+	jobs := make(chan struct{})
 	errs := make(chan error, targetResources)
 
-	for range targetResources {
+	concurrency := int(p.maxConnCreateConcurrency)
+	if concurrency > targetResources {
+		concurrency = targetResources
+	}
+
+	var workers sync.WaitGroup
+	for range concurrency {
+		workers.Add(1)
 		go func() {
-			err := p.p.CreateResource(ctx)
-			// Ignore ErrNotAvailable since it means that the pool has become full since we started creating resource.
-			if err == puddle.ErrNotAvailable {
-				err = nil
+			defer workers.Done()
+			for range jobs {
+				attempt := 0
+				for {
+					err := p.p.CreateResource(ctx)
+					// Ignore ErrNotAvailable since it means that the pool has become full since we started creating resource.
+					if err == puddle.ErrNotAvailable {
+						err = nil
+					}
+					if err == nil {
+						break
+					}
+
+					// Pool shutdown and our own timeout/cancellation are not server-side dial failures.
+					select {
+					case <-p.closeChan:
+						return
+					case <-ctx.Done():
+						errs <- ctx.Err()
+						return
+					default:
+					}
+
+					p.backgroundConnectFailureCount.Add(1)
+					delay := backoff(attempt)
+					select {
+					case <-p.closeChan:
+						return
+					case <-ctx.Done():
+						errs <- ctx.Err()
+						return
+					case <-time.After(delay):
+					}
+					attempt++
+				}
 			}
-			errs <- err
 		}()
 	}
 
-	var firstError error
+	go func() {
+		workers.Wait()
+		close(errs)
+	}()
+
 	for range targetResources {
-		err := <-errs
+		select {
+		case jobs <- struct{}{}:
+		case <-ctx.Done():
+			close(jobs)
+			for range errs {
+			}
+			return ctx.Err()
+		case <-p.closeChan:
+			close(jobs)
+			for range errs {
+			}
+			return nil
+		}
+	}
+	close(jobs)
+
+	var firstError error
+	for err := range errs {
 		if err != nil && firstError == nil {
 			cancel()
 			firstError = err
@@ -767,10 +891,13 @@ func (p *Pool) Config() *Config { return p.config.Copy() }
 // Stat returns a pgxpool.Stat struct with a snapshot of Pool statistics.
 func (p *Pool) Stat() *Stat {
 	return &Stat{
-		s:                    p.p.Stat(),
-		newConnsCount:        p.newConnsCount.Load(),
-		lifetimeDestroyCount: p.lifetimeDestroyCount.Load(),
-		idleDestroyCount:     p.idleDestroyCount.Load(),
+		s:                             p.p.Stat(),
+		newConnsCount:                 p.newConnsCount.Load(),
+		lifetimeDestroyCount:          p.lifetimeDestroyCount.Load(),
+		idleDestroyCount:              p.idleDestroyCount.Load(),
+		backgroundConnectFailureCount: p.backgroundConnectFailureCount.Load(),
+		minConns:                      p.minConns,
+		minIdleConns:                  p.minIdleConns,
 	}
 }
 

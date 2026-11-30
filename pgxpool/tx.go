@@ -48,6 +48,11 @@ func (tx *Tx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnName
 }
 
 func (tx *Tx) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if tx.c != nil {
+		if tx.c.connResource().markBatchSessionStateChanged(b) {
+			tx.c.Conn().ResetSessionCaches()
+		}
+	}
 	return tx.t.SendBatch(ctx, b)
 }
 
@@ -67,14 +72,29 @@ func (tx *Tx) Prepare(ctx context.Context, name, sql string) (*pgconn.StatementD
 }
 
 func (tx *Tx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	if tx.c != nil {
+		if tx.c.connResource().markSessionStateChanged(sql) {
+			tx.c.Conn().ResetSessionCaches()
+		}
+	}
 	return tx.t.Exec(ctx, sql, arguments...)
 }
 
 func (tx *Tx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if tx.c != nil {
+		if tx.c.connResource().markSessionStateChanged(sql) {
+			tx.c.Conn().ResetSessionCaches()
+		}
+	}
 	return tx.t.Query(ctx, sql, args...)
 }
 
 func (tx *Tx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if tx.c != nil {
+		if tx.c.connResource().markSessionStateChanged(sql) {
+			tx.c.Conn().ResetSessionCaches()
+		}
+	}
 	return tx.t.QueryRow(ctx, sql, args...)
 }
 

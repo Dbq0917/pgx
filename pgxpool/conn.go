@@ -21,7 +21,8 @@ func (c *Conn) Release() {
 		return
 	}
 
-	conn := c.Conn()
+	cr := c.connResource()
+	conn := cr.conn
 	res := c.res
 	c.res = nil
 
@@ -49,12 +50,29 @@ func (c *Conn) Release() {
 		return
 	}
 
-	if c.p.afterRelease == nil {
+	needsReset := cr.sessionStateChanged || cr.serverStatementsLost
+	if !needsReset && c.p.afterRelease == nil {
 		res.Release()
 		return
 	}
 
 	go func() {
+		if needsReset {
+			ctx, cancel := context.WithTimeout(context.Background(), sessionResetTimeout)
+			err := cr.resetSession(ctx)
+			cancel()
+			if err != nil {
+				res.Destroy()
+				c.p.triggerHealthCheck()
+				return
+			}
+		}
+
+		if c.p.afterRelease == nil {
+			res.Release()
+			return
+		}
+
 		if c.p.afterRelease(conn) {
 			res.Release()
 		} else {
@@ -83,18 +101,30 @@ func (c *Conn) Hijack() *pgx.Conn {
 }
 
 func (c *Conn) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	if c.connResource().markSessionStateChanged(sql) {
+		c.Conn().ResetSessionCaches()
+	}
 	return c.Conn().Exec(ctx, sql, arguments...)
 }
 
 func (c *Conn) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if c.connResource().markSessionStateChanged(sql) {
+		c.Conn().ResetSessionCaches()
+	}
 	return c.Conn().Query(ctx, sql, args...)
 }
 
 func (c *Conn) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if c.connResource().markSessionStateChanged(sql) {
+		c.Conn().ResetSessionCaches()
+	}
 	return c.Conn().QueryRow(ctx, sql, args...)
 }
 
 func (c *Conn) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if c.connResource().markBatchSessionStateChanged(b) {
+		c.Conn().ResetSessionCaches()
+	}
 	return c.Conn().SendBatch(ctx, b)
 }
 

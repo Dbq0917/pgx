@@ -401,15 +401,23 @@ func (c *Conn) Deallocate(ctx context.Context, name string) error {
 
 // DeallocateAll releases all previously prepared statements from the server and client, where it also resets the statement and description cache.
 func (c *Conn) DeallocateAll(ctx context.Context) error {
+	c.ResetSessionCaches()
+	_, err := c.pgConn.Exec(ctx, "deallocate all").ReadAll()
+	return err
+}
+
+// ResetSessionCaches clears the client-side prepared statement and description caches without changing anything on the
+// server. This is useful when server-side prepared statements have been deallocated by something other than pgx (for
+// example, a DISCARD ALL executed by a connection pool).
+func (c *Conn) ResetSessionCaches() {
 	c.preparedStatements = map[string]*pgconn.StatementDescription{}
+	c.failedDescribeStatement = ""
 	if c.config.StatementCacheCapacity > 0 {
 		c.statementCache = stmtcache.NewLRUCache(c.config.StatementCacheCapacity)
 	}
 	if c.config.DescriptionCacheCapacity > 0 {
 		c.descriptionCache = stmtcache.NewLRUCache(c.config.DescriptionCacheCapacity)
 	}
-	_, err := c.pgConn.Exec(ctx, "deallocate all").ReadAll()
-	return err
 }
 
 func (c *Conn) bufferNotifications(_ *pgconn.PgConn, n *pgconn.Notification) {

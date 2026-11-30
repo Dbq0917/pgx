@@ -23,5 +23,12 @@ specified here. In addition, a config struct can be created by [ParseConfig].
 
 A pool returns without waiting for any connections to be established. Acquire a connection immediately after creating
 the pool to check if a connection can successfully be established.
+
+Session State
+
+When a connection is released after executing statements that change session state (for example SET, PREPARE, or
+LISTEN), the pool resets that state before the connection is reused. Settings established by AfterConnect are restored
+after the reset. A session reset does not deallocate prepared statements unless the application already did so, so the
+statement cache stays usable across borrows.
 */
 package pgxpool

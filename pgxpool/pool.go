@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,12 +26,225 @@ var (
 	defaultPingTimeout       = time.Duration(0)
 )
 
+const sessionResetTimeout = 15 * time.Second
+
 type connResource struct {
-	conn       *pgx.Conn
-	conns      []Conn
-	poolRows   []poolRow
-	poolRowss  []poolRows
-	maxAgeTime time.Time
+	conn                 *pgx.Conn
+	conns                []Conn
+	poolRows             []poolRow
+	poolRowss            []poolRows
+	maxAgeTime           time.Time
+	sessionSettings      []sessionSetting
+	sessionStateChanged  bool
+	serverStatementsLost bool
+	isCockroach          bool
+}
+
+type sessionSetting struct {
+	name  string
+	value string
+}
+
+func captureSessionSettings(ctx context.Context, conn *pgx.Conn) []sessionSetting {
+	settings := make([]sessionSetting, 0, 8)
+	seen := make(map[string]struct{}, 8)
+
+	addSetting := func(name, value string) {
+		key := strings.ToLower(name)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		settings = append(settings, sessionSetting{name: name, value: value})
+	}
+
+	// TimeZone is reported by the server and is the most common session setting a pool needs to preserve. Use it as a
+	// fallback when pg_settings is unavailable (for example on non-PostgreSQL compatible servers).
+	if timeZone := conn.PgConn().ParameterStatus("TimeZone"); timeZone != "" {
+		addSetting("TimeZone", timeZone)
+	}
+
+	// A PostgreSQL-compatible server reports server_version during startup. Skip the extra query for simple test servers
+	// and other wire-compatible implementations that do not maintain pg_settings.
+	if conn.PgConn().ParameterStatus("server_version") == "" {
+		return settings
+	}
+
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	rows, err := conn.Query(queryCtx, "select name, setting from pg_settings where context in ('user', 'superuser') and source in ('session', 'client') order by name", pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
+		return settings
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return settings
+		}
+		addSetting(name, value)
+	}
+
+	if rows.Err() != nil {
+		return settings
+	}
+
+	return settings
+}
+
+func (cr *connResource) markSessionStateChanged(sql string) (statementsLost bool) {
+	changed, statementsLost := sqlChangesSessionState(sql)
+	if changed {
+		cr.sessionStateChanged = true
+	}
+	if statementsLost {
+		cr.serverStatementsLost = true
+	}
+	return statementsLost
+}
+
+func (cr *connResource) markBatchSessionStateChanged(b *pgx.Batch) (statementsLost bool) {
+	for _, qq := range b.QueuedQueries {
+		if cr.markSessionStateChanged(qq.SQL) {
+			statementsLost = true
+		}
+	}
+	return statementsLost
+}
+
+func (cr *connResource) resetSession(ctx context.Context) error {
+	var resetSQL string
+	if cr.isCockroach {
+		resetSQL = "RESET ALL;"
+	} else {
+		// This is DISCARD ALL without DEALLOCATE ALL. Prepared statements are deliberately retained so that the client
+		// statement cache remains usable. A DISCARD ALL or DEALLOCATE ALL executed by the application is handled below.
+		resetSQL = `SET SESSION AUTHORIZATION DEFAULT;
+RESET ROLE;
+CLOSE ALL;
+RESET ALL;
+UNLISTEN *;
+SELECT pg_advisory_unlock_all();
+DISCARD PLANS;
+DISCARD SEQUENCES;
+DISCARD TEMP;`
+	}
+
+	if cr.serverStatementsLost {
+		resetSQL = "DEALLOCATE ALL;" + resetSQL
+	}
+
+	for _, setting := range cr.sessionSettings {
+		resetSQL += " SELECT set_config(" + quoteSQLString(setting.name) + ", " + quoteSQLString(setting.value) + ", false);"
+	}
+
+	_, err := cr.conn.PgConn().Exec(ctx, resetSQL).ReadAll()
+	if err != nil {
+		return err
+	}
+
+	if cr.serverStatementsLost {
+		cr.conn.ResetSessionCaches()
+	}
+
+	cr.sessionStateChanged = false
+	cr.serverStatementsLost = false
+	return nil
+}
+
+func quoteSQLString(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func sqlChangesSessionState(sql string) (changed bool, statementsLost bool) {
+	firstKeyword := firstSQLKeyword(sql)
+
+	switch firstKeyword {
+	case "SET", "RESET", "LISTEN", "UNLISTEN", "CLOSE", "DECLARE", "LOAD", "PREPARE":
+		changed = true
+	case "DISCARD":
+		changed = true
+		statementsLost = containsFold(sql, "all")
+	case "DEALLOCATE":
+		changed = true
+		statementsLost = true
+	case "CREATE":
+		changed = isCreateTempStatement(sql)
+	}
+
+	if firstKeyword == "SELECT" {
+		if containsFold(sql, "set_config") || containsFold(sql, "pg_advisory_") {
+			changed = true
+		}
+	}
+
+	return changed, statementsLost
+}
+
+func isCreateTempStatement(sql string) bool {
+	return containsFold(sql, "create temp") ||
+		containsFold(sql, "create temporary") ||
+		containsFold(sql, "create global temp") ||
+		containsFold(sql, "create global temporary")
+}
+
+func firstSQLKeyword(sql string) string {
+	for {
+		sql = strings.TrimLeft(sql, " \t\r\n")
+		switch {
+		case strings.HasPrefix(sql, "--"):
+			i := strings.IndexByte(sql, '\n')
+			if i < 0 {
+				return ""
+			}
+			sql = sql[i+1:]
+		case strings.HasPrefix(sql, "/*"):
+			i := strings.Index(sql, "*/")
+			if i < 0 {
+				return ""
+			}
+			sql = sql[i+2:]
+		default:
+			i := 0
+			for i < len(sql) {
+				c := sql[i]
+				if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+					i++
+				} else {
+					break
+				}
+			}
+			return strings.ToUpper(sql[:i])
+		}
+	}
+}
+
+func containsFold(s, substr string) bool {
+	if len(substr) > len(s) {
+		return false
+	}
+	for i := 0; i+len(substr) <= len(s); i++ {
+		match := true
+		for j := range len(substr) {
+			a, b := s[i+j], substr[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func (cr *connResource) getConn(p *Pool, res *puddle.Resource[*connResource]) *Conn {
@@ -311,15 +525,21 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 					}
 				}
 
+				serverVersion := strings.ToLower(conn.PgConn().ParameterStatus("server_version"))
+				isCockroach := strings.Contains(serverVersion, "cockroach")
+				sessionSettings := captureSessionSettings(ctx, conn)
+
 				jitterSecs := rand.Float64() * config.MaxConnLifetimeJitter.Seconds()
 				maxAgeTime := time.Now().Add(config.MaxConnLifetime).Add(time.Duration(jitterSecs) * time.Second)
 
 				cr := &connResource{
-					conn:       conn,
-					conns:      make([]Conn, 64),
-					poolRows:   make([]poolRow, 64),
-					poolRowss:  make([]poolRows, 64),
-					maxAgeTime: maxAgeTime,
+					conn:            conn,
+					conns:           make([]Conn, 64),
+					poolRows:        make([]poolRow, 64),
+					poolRowss:       make([]poolRows, 64),
+					maxAgeTime:      maxAgeTime,
+					sessionSettings: sessionSettings,
+					isCockroach:     isCockroach,
 				}
 
 				return cr, nil
